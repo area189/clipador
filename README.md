@@ -72,3 +72,16 @@ entrypoint = "api.download:handler"
 
 Além disso, `api/download.py` também entrega `index.html`, `css/` e `js/` se a requisição passar pela função,
 evitando página em branco em qualquer modo de roteamento da Vercel.
+
+
+## Novidades profissionais da v0.4
+
+- **Legendas sincronizadas pelo tempo real do Whisper**: em vez de dividir o tempo igualmente entre frases, mostra o texto correspondente ao instante exato do trecho (`timestamp` do segmento). Se você editar manualmente no card, o modo manual passa a valer.
+- **Sem corte de palavras no vídeo**: fonte auto-ajustável (`ajustarTexto`) e quebra de linha inteligente — nada de `slice(0, 3)` escondendo o final da frase.
+- **Presets de estilo de legenda**: Clássico amarelo, Caixa preta estilo creator (pílula preta arredondada + texto branco), Neon verde e Minimalista branco.
+- **Modo de enquadramento**: *Corte vertical direto* com slider individual de posição (0–100% para posicionar o rosto) ou *Fundo desfocado* (borrão da cena ao fundo + vídeo 16:9 inteiro sem cortar nada).
+- **Whisper Tiny ou Base**: opção `whisper-base` (~145 MB) para legendas mais precisas em PT-BR.
+- **Duração alvo configurável** (~20s, ~30s, ~45s, ~60s) e **palavras-chave do nicho** com peso extra no score (score exibido de 0 a 100).
+- **Qualidade 720p (4 Mbps) ou Full HD 1080p (8 Mbps)** e **exportação em MP4 quando o Chrome suporta** (cai automaticamente para WebM caso contrário).
+- **Exportação individual por card** + botão **Exportar este clip**, sem precisar rodar a fila inteira.
+- **Exportação `.SRT` real** (individual ou em lote para os selecionados), com timestamps ajustados ao início de cada clip — pronta para importar no **CapCut, Premiere ou DaVinci Resolve**.

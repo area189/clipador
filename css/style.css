@@ -67,3 +67,11 @@ video.clip-preview{object-fit:contain}
 .clip-score{color:#ffd54d;font-size:.85rem;font-weight:700}
 .thumb-placeholder{width:220px;height:124px;border-radius:12px;background:var(--card2);border:1px solid var(--borda);display:flex;align-items:center;justify-content:center;font-size:2.4rem}
 @media (max-width:560px){.thumb-placeholder{width:100%;height:90px}}
+
+/* ---------- v0.4 Pro ---------- */
+.sec-titulo{font-size:.88rem;text-transform:uppercase;letter-spacing:.06em;color:var(--txt);margin:18px 0 8px}
+#palavrasExtras{width:100%;font-size:.88rem}
+.clip-acoes{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.btn-mini{font-size:.8rem;padding:7px 12px;border-radius:8px}
+.posx-wrap{margin-top:8px;font-size:.78rem;color:var(--mute)}
+.posx-wrap input{width:100%;max-width:360px}
