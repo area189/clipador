@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Clipador IA Pro · Área 189</title>
+<link rel="stylesheet" href="/css/style.css">
+<script type="importmap">
+{ "imports": { "@xenova/transformers": "https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2" } }
+</script>
+</head>
+<body>
+<header>
+  <div class="logo">🎬 Clipador <span>IA Pro</span></div>
+  <div class="tagline">Link do YouTube ou arquivo local → melhores momentos com legendas sincronizadas, enquadramento profissional e exportação pronta para Shorts / TikTok / Reels</div>
+</header>
+
+<main>
+  <section id="s-link" class="card">
+    <div class="abas" role="tablist">
+      <button id="aba-link" class="aba ativa" role="tab">🔗 Link do YouTube</button>
+      <button id="aba-arq" class="aba" role="tab">📁 Enviar arquivo</button>
+    </div>
+
+    <div id="painel-link">
+      <div class="campo-link">
+        <input id="url" type="url" placeholder="https://www.youtube.com/watch?v=... (vídeo, VOD ou shorts)" autocomplete="off" spellcheck="false">
+        <button id="btn-analisar" class="btn primario">Encontrar melhores momentos</button>
+      </div>
+    </div>
+
+    <div id="painel-arq" hidden>
+      <div id="dropzone" tabindex="0">
+        <div class="dz-icone">📥</div>
+        <div class="dz-txt"><strong>Arraste o vídeo ou áudio aqui</strong> ou clique para escolher</div>
+        <div class="dz-sub">MP4 · WebM · MKV · MOV · MP3 · WAV · M4A — processado localmente no seu navegador</div>
+        <input id="arquivo" type="file" accept="video/*,audio/*,.mkv,.mov,.m4a,.webm,.mp4,.mp3,.wav,.ogg,.flac" hidden>
+      </div>
+      <div id="arq-info" class="muted" hidden></div>
+      <div class="campo-link" style="margin-top:12px">
+        <button id="btn-analisar-arq" class="btn primario" disabled>Encontrar melhores momentos no arquivo</button>
+      </div>
+    </div>
+
+    <h3 class="sec-titulo">Configurações de análise</h3>
+    <div class="opts">
+      <label>Formato
+        <select id="formato">
+          <option value="9:16" selected>9:16 (Shorts / TikTok / Reels)</option>
+          <option value="16:9">16:9 (YouTube)</option>
+        </select>
+      </label>
+      <label>Quantidade
+        <select id="qtd">
+          <option>3</option><option selected>5</option><option>8</option><option>12</option>
+        </select>
+      </label>
+      <label>Duração alvo
+        <select id="durAlvo">
+          <option value="20">~20s (curto/punch)</option>
+          <option value="30" selected>~30s (padrão viral)</option>
+          <option value="45">~45s</option>
+          <option value="60">~60s</option>
+        </select>
+      </label>
+      <label>Idioma da fala
+        <select id="idioma">
+          <option value="portuguese" selected>Português</option>
+          <option value="english">Inglês</option>
+          <option value="spanish">Espanhol</option>
+          <option value="auto">Detectar automaticamente</option>
+        </select>
+      </label>
+      <label>Modelo Whisper
+        <select id="modelo">
+          <option value="tiny" selected>Tiny — rápido (~75 MB)</option>
+          <option value="base">Base — mais preciso (~145 MB)</option>
+        </select>
+      </label>
+    </div>
+    <div class="campo-link" style="margin-top:10px">
+      <input id="palavrasExtras" type="text" placeholder="Palavras do seu nicho para pontuar mais (ex.: vendas, mentoria, deus, gol, R$) — separadas por vírgula" autocomplete="off">
+    </div>
+
+    <h3 class="sec-titulo">Visual da exportação</h3>
+    <div class="opts">
+      <label>Estilo da legenda
+        <select id="estiloLeg">
+          <option value="amarelo" selected>Clássico amarelo (contorno)</option>
+          <option value="caixa">Caixa preta estilo creator</option>
+          <option value="verde">Neon verde</option>
+          <option value="branco">Minimalista branco</option>
+        </select>
+      </label>
+      <label>Enquadramento (9:16)
+        <select id="layoutClip">
+          <option value="crop" selected>Corte vertical direto (rosto central)</option>
+          <option value="blur">Fundo desfocado (não corta a cena)</option>
+        </select>
+      </label>
+      <label>Qualidade
+        <select id="qualidade">
+          <option value="720" selected>HD 720p · 4 Mbps</option>
+          <option value="1080">Full HD 1080p · 8 Mbps</option>
+        </select>
+      </label>
+    </div>
+    <p class="dica">A transcrição e a seleção rodam no seu navegador. Durante a exportação (em tempo real), mantenha esta aba visível em primeiro plano.</p>
+  </section>
+
+  <section id="s-prog" class="card" hidden>
+    <div class="prog-titulo" id="prog-titulo">Preparando…</div>
+    <div class="barra"><div id="prog-barra"></div></div>
+    <div class="prog-detalhe" id="prog-detalhe"></div>
+  </section>
+
+  <section id="s-res" hidden>
+    <div class="video-info">
+      <img id="v-thumb" alt="">
+      <div class="thumb-placeholder" id="v-thumb-ph" hidden>🎬</div>
+      <div>
+        <h2 id="v-titulo"></h2>
+        <div class="muted" id="v-meta"></div>
+        <div class="campo-link" style="align-items:center">
+          <button id="btn-exportar" class="btn primario grande">⬇ Exportar clips selecionados</button>
+          <button id="btn-exportar-srt" class="btn grande">⬇ Baixar todos .SRT (CapCut/Premiere)</button>
+        </div>
+        <div class="muted" id="export-status"></div>
+      </div>
+    </div>
+    <div id="timeline-wrap"><canvas id="timeline" height="70"></canvas></div>
+    <div id="clips"></div>
+  </section>
+</main>
+
+<footer>Área 189 Publicidade · Whisper local (Xenova) · Legendas sincronizadas por timestamp · SRT + MP4/WebM</footer>
+<script type="module" src="/js/app.js"></script>
+</body>
+</html>
