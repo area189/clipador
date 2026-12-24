@@ -123,19 +123,30 @@ class handler(BaseHTTPRequestHandler):
         # para nunca estourar o limite de resposta da Vercel nem a memória da função.
         fim = start + MAX_CHUNK - 1 if pedido_fim is None else min(pedido_fim, start + MAX_CHUNK - 1)
         headers["Range"] = f"bytes={start}-{fim}"
-        req = urllib.request.Request(alvo["url"], headers=headers)
-        try:
-            r = urllib.request.urlopen(req, timeout=60)
-        except urllib.error.HTTPError as e:
-            # 416 = range além do fim (ex.: player pediu mais que o tamanho); repassa limpo
-            body = b""
-            self.send_response(e.code)
-            self._cors()
-            cr = e.headers.get("Content-Range") if e.headers else None
-            if cr: self.send_header("Content-Range", cr)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+        r = None
+        ultimo_erro = None
+        for tentativa in range(3):
+            req = urllib.request.Request(alvo["url"], headers=headers)
+            try:
+                r = urllib.request.urlopen(req, timeout=40)
+                break
+            except urllib.error.HTTPError as e:
+                ultimo_erro = e
+                break  # erro HTTP definitivo (ex.: 416) — não adianta repetir igual
+            except Exception as e:
+                ultimo_erro = e
+                time.sleep(1 + tentativa)
+        if r is None:
+            if isinstance(ultimo_erro, urllib.error.HTTPError):
+                e = ultimo_erro
+                self.send_response(e.code)
+                self._cors()
+                cr = e.headers.get("Content-Range") if e.headers else None
+                if cr: self.send_header("Content-Range", cr)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raise ultimo_erro  # timeout/conexão caída: do_GET devolve 502 em JSON limpo
         with r:
             mime = (r.headers.get("Content-Type") or alvo.get("mime") or "application/octet-stream").split(";")[0]
             if r.status == 206:

@@ -99,14 +99,28 @@ async function baixarAudioBlocos(url){
     prog(6 + ratio * 8, "Baixando áudio…", (baixados/1048576).toFixed(1) + " MB de " + (total/1048576).toFixed(1) + " MB");
   };
   atualizar();
+  async function fetchBlocoComRetry(ini, fim){
+    let ultErr = null;
+    for (let t = 0; t < 4; t++){
+      try {
+        const r = await fetch(base, { headers: { Range: `bytes=${ini}-${fim}` }, signal: AbortSignal.timeout(100000) });
+        if (r.status !== 206 && r.status !== 200) throw new Error("HTTP " + r.status);
+        return new Uint8Array(await r.arrayBuffer());
+      } catch (e){
+        ultErr = e;
+        prog($("prog-barra").style.width.replace("%","") || 6, "Baixando áudio (reconectando bloco lento)…",
+          `Reenviando bloco ${Math.floor(ini/CHUNK_BYTES)+1}/${totalBlocos} (tentativa ${t+2}) — o YouTube deu uma pausa na conexão.`);
+        await new Promise(res => setTimeout(res, 1200 * (t + 1)));
+      }
+    }
+    throw ultErr || new Error("Falha ao baixar bloco de áudio");
+  }
   async function worker(){
     while (proximo < totalBlocos && !falha){
       const idx = proximo++;
       const ini = idx * CHUNK_BYTES, fim = Math.min(total, ini + CHUNK_BYTES) - 1;
       try {
-        const r = await fetch(base, { headers: { Range: `bytes=${ini}-${fim}` } });
-        if (r.status !== 206 && r.status !== 200) throw new Error("HTTP " + r.status);
-        const buf = new Uint8Array(await r.arrayBuffer());
+        const buf = await fetchBlocoComRetry(ini, fim);
         out.set(buf.subarray(0, Math.min(buf.length, fim - ini + 1)), ini);
         baixados += Math.min(buf.length, fim - ini + 1);
         atualizar();
