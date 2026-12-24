@@ -4,10 +4,20 @@
 # - mode=video -> faz proxy do vídeo progressivo <=360p (para exportação; CORS liberado p/ canvas)
 # CORREÇÃO: repassa o header Range do cliente e responde 206/Content-Range — sem isso
 # o elemento <video> não consegue dar seek e a exportação falhava na maioria dos casos.
-import json, re, urllib.parse, urllib.request
+import json, os, re, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler
 
 CACHE = {}
+
+# Com [tool.vercel] entrypoint, a Vercel envia TODAS as requisições para este handler,
+# inclusive a página inicial. Por isso ele também entrega os arquivos do site.
+RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SITE = {
+    "/": ("index.html", "text/html"),
+    "/index.html": ("index.html", "text/html"),
+    "/js/app.js": ("js/app.js", "text/javascript"),
+    "/css/style.css": ("css/style.css", "text/css"),
+}
 
 def extrair(url):
     import yt_dlp
@@ -78,12 +88,29 @@ class handler(BaseHTTPRequestHandler):
                 if not b: break
                 self.wfile.write(b)
 
+    def _arquivo(self, nome, tipo):
+        with open(os.path.join(RAIZ, nome), "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", tipo + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         try:
+            caminho = urllib.parse.urlparse(self.path).path
+            if caminho in SITE:
+                return self._arquivo(*SITE[caminho])
+            if caminho.rstrip("/") != "/api/download":
+                return self._json(404, {"error": "Página não encontrada."})
             p = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             url = (p.get("url") or [""])[0].strip()
             modo = (p.get("mode") or ["info"])[0].strip()
-            if not re.match(r"^https?://", url) or "youtu" not in url:
+            if url and not re.match(r"^https?://", url):
+                url = "https://" + url
+            host = urllib.parse.urlparse(url).hostname or ""
+            if not re.search(r"(^|\.)(youtube\.com|youtu\.be)$", host):
                 return self._json(400, {"error": "URL do YouTube inválida."})
             dados = CACHE.get(url)
             if not dados:
