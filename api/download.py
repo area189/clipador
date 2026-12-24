@@ -11,7 +11,7 @@
 # 4. Cache com validade (URLs do googlevideo expiram em ~6h) e suporte a cookies do YouTube
 #    (cookies.txt local, YOUTUBE_COOKIES_FILE ou variável de ambiente YOUTUBE_COOKIES)
 #    para contornar o bloqueio "Sign in to confirm you're not a bot".
-import json, mimetypes, os, re, time, urllib.error, urllib.parse, urllib.request
+import glob, hashlib, json, mimetypes, os, re, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler
 
 CACHE = {}
@@ -92,6 +92,50 @@ def obter_dados(url):
     return dados
 
 
+
+BAIXADOS_DIR = os.path.join(tempfile.gettempdir(), "clipador-baixados")
+BAIXADOS_LOCK = threading.Lock()
+
+def garantir_download_local(url, modo):
+    """Baixa mídia com o motor nativo do yt-dlp para o disco local (apenas modo LOCAL_SERVER).
+    Evita os stalls/502 de múltiplos pedidos Range simultâneos ao googlevideo. Retorna caminho."""
+    os.makedirs(BAIXADOS_DIR, exist_ok=True)
+    chave = hashlib.md5(f"{modo}|{url}".encode()).hexdigest()[:12]
+    for arq in glob.glob(os.path.join(BAIXADOS_DIR, chave + "_*")):
+        if os.path.isfile(arq) and os.path.getsize(arq) > 1024 and not arq.endswith((".part", ".ytdl")):
+            return arq
+    with BAIXADOS_LOCK:
+        for arq in glob.glob(os.path.join(BAIXADOS_DIR, chave + "_*")):
+            if os.path.isfile(arq) and os.path.getsize(arq) > 1024 and not arq.endswith((".part", ".ytdl")):
+                return arq
+        import yt_dlp
+        formato = ("bestaudio[ext=m4a]/bestaudio/best" if modo == "audio"
+                   else "best[height<=360][vcodec!=none][acodec!=none]/best[height<=720][vcodec!=none][acodec!=none]/best")
+        opts = {
+            "quiet": True, "no_warnings": True, "noplaylist": True, "overwrites": False, "continuedl": True,
+            "retries": 10, "fragment_retries": 10, "extractor_retries": 5, "socket_timeout": 30,
+            "outtmpl": os.path.join(BAIXADOS_DIR, chave + "_%(ext)s"),
+            "format": formato,
+            "http_headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"},
+        }
+        cf = _cookiefile()
+        if cf:
+            opts["cookiefile"] = cf
+        clients = os.environ.get("YOUTUBE_PLAYER_CLIENT", "").strip()
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": [c.strip() for c in clients.split(",") if c.strip()]}}
+        with yt_dlp.YoutubeDL(opts) as y:
+            info = y.extract_info(url, download=True)
+            caminho = y.prepare_filename(info)
+            if info.get("requested_downloads"):
+                caminho = info["requested_downloads"][0].get("filepath") or caminho
+        if not os.path.isfile(caminho):
+            cand = [f for f in glob.glob(os.path.join(BAIXADOS_DIR, chave + "_*")) if not f.endswith((".part", ".ytdl"))]
+            if not cand:
+                raise RuntimeError("O download do yt-dlp não gerou arquivo.")
+            caminho = max(cand, key=os.path.getmtime)
+        return caminho
+
 class handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -112,6 +156,37 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _servir_arquivo_local(self, caminho, mime):
+        """Serve arquivo do disco local com suporte exato a Range e 206 — zero latência de rede externa."""
+        tamanho_total = os.path.getsize(caminho)
+        rng = (self.headers.get("Range") or "").strip()
+        m = re.match(r"^bytes=(\d+)-(\d*)$", rng)
+        start = int(m.group(1)) if m else 0
+        fim_ped = int(m.group(2)) if (m and m.group(2)) else (tamanho_total - 1)
+        start = min(start, max(0, tamanho_total - 1))
+        fim = min(fim_ped, tamanho_total - 1, start + MAX_CHUNK - 1)
+        if start >= tamanho_total or fim < start:
+            self.send_response(416); self._cors()
+            self.send_header("Content-Range", f"bytes */{tamanho_total}")
+            self.send_header("Content-Length", "0")
+            self.end_headers(); return
+        qtd = fim - start + 1
+        self.send_response(206)
+        self._cors()
+        self.send_header("Content-Type", mime)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Range", f"bytes {start}-{fim}/{tamanho_total}")
+        self.send_header("Content-Length", str(qtd))
+        self.end_headers()
+        with open(caminho, "rb") as f:
+            f.seek(start)
+            restante = qtd
+            while restante > 0:
+                b = f.read(min(65536, restante))
+                if not b: break
+                self.wfile.write(b)
+                restante -= len(b)
 
     def _proxy(self, alvo):
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"}
@@ -229,7 +304,13 @@ class handler(BaseHTTPRequestHandler):
             alvo = dados["audio"] if modo == "audio" else dados.get("video360")
             if not alvo:
                 return self._json(422, {"error": "Este vídeo não tem versão progressiva para exportar. A prévia continua funcionando."})
-            self._proxy(alvo)
+            if os.environ.get("LOCAL_SERVER") == "1":
+                local = garantir_download_local(url, "audio" if modo == "audio" else "video")
+                ext_local = os.path.splitext(local)[1].lstrip(".").lower()
+                mime_local = MIME_POR_EXT.get(ext_local) or mimetypes.guess_type(local)[0] or alvo.get("mime")
+                self._servir_arquivo_local(local, mime_local)
+            else:
+                self._proxy(alvo)
             cabecalhos_enviados = True
         except (BrokenPipeError, ConnectionResetError):
             pass  # cliente cancelou seek/download — normal

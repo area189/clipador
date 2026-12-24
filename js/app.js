@@ -79,6 +79,7 @@ function trocarAba(qual){
 // ---------- download de áudio por blocos Range ----------
 async function baixarAudioBlocos(url){
   const base = API + "?mode=audio&url=" + encodeURIComponent(url);
+  prog(6, "Preparando áudio…", "No modo local, o yt-dlp baixa o áudio completo para o seu PC na primeira vez (pode levar alguns minutos). Depois os blocos abrem instantaneamente do disco.");
   const r0 = await fetch(base, { headers: { Range: "bytes=0-" + (CHUNK_BYTES - 1) } });
   if (!r0.ok){
     const j = await r0.json().catch(() => ({}));
