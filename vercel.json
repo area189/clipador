@@ -1,5 +1,5 @@
 {
-  "functions": { "api/download.py": { "maxDuration": 60 } },
+  "functions": { "api/download.py": { "maxDuration": 60, "memory": 1024 } },
   "headers": [
     { "source": "/(.*)",
       "headers": [

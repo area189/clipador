@@ -1,16 +1,14 @@
-// Clipador IA — fluxo: link/arquivo → áudio → Whisper (navegador) → momentos → preview/export
+// Clipador IA v0.3 — fluxo: link/arquivo → áudio → Whisper (navegador) → momentos → preview/export
 import { pipeline, env } from "@xenova/transformers";
 env.allowLocalModels = false;
 
 const $ = (id) => document.getElementById(id);
 const API = "/api/download";
+const CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB — abaixo do teto de 4,5 MB da Vercel
 const DADOS = {
-  modo: null,        // "link" | "arquivo"
-  info: null,        // {title, duration, thumb}
+  modo: null, info: null,
   chunks: [], energia: [], clips: [],
-  videoUrl: null,    // blob: (arquivo) ou /api/download?mode=video (link)
-  temVideo: false,
-  arquivo: null,
+  videoUrl: null, temVideo: false, arquivo: null,
 };
 
 const PALAVRAS_HYPE = ["nossa","caramba","uau","meu deus","olha isso","que isso","haha",
@@ -23,16 +21,17 @@ const PALAVRAS_HYPE = ["nossa","caramba","uau","meu deus","olha isso","que isso"
 // ---------- util ----------
 function ytId(url){ const m = String(url).match(/(?:youtu\.be\/|v=|shorts\/|embed\/|live\/)([\w-]{11})/); return m ? m[1] : null; }
 function fmtT(s){ s = Math.max(0, Math.round(s)); return String(Math.floor(s/60)).padStart(2,"0") + ":" + String(s%60).padStart(2,"0"); }
+function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
 function prog(pct, titulo, detalhe){
   $("s-prog").hidden = false;
-  $("prog-barra").style.width = Math.min(100, Math.round(pct)) + "%";
+  $("prog-barra").style.width = Math.min(100, Math.max(0, Math.round(pct))) + "%";
   if (titulo) $("prog-titulo").textContent = titulo;
   if (detalhe !== undefined) $("prog-detalhe").textContent = detalhe;
 }
 async function fetchJson(url){
   const r = await fetch(url);
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || ("Erro " + r.status));
+  if (!r.ok) throw new Error(j.error || ("Erro HTTP " + r.status));
   return j;
 }
 function langSel(){
@@ -52,14 +51,15 @@ inpArq.addEventListener("change", () => { if (inpArq.files[0]) receberArquivo(in
 function receberArquivo(f){
   const ok = /^(video|audio)\//.test(f.type) || /\.(mkv|mov|m4a|webm|mp4|mp3|wav|ogg|flac|m4v|ts)$/i.test(f.name);
   if (!ok){ alert("Formato não reconhecido. Envie um vídeo (MP4, WebM, MKV, MOV…) ou áudio (MP3, WAV, M4A…)."); return; }
-  if (f.size > 2 * 1024 * 1024 * 1024){ alert("Arquivo acima de 2 GB. Para lives muito longas, prefira o link do YouTube."); return; }
+  // Limite de 2 GB removido: o limite real é a RAM disponível no navegador.
   DADOS.arquivo = f;
   $("arq-info").hidden = false;
-  $("arq-info").textContent = "📄 " + f.name + " · " + (f.size/1024/1024).toFixed(1) + " MB" + (/^(video|audio)\//.test(f.type) && f.type.startsWith("audio") ? " (áudio — exportação de vídeo indisponível)" : "");
+  const tipo = f.type.startsWith("audio/") ? " (áudio — sem exportação de vídeo)" : "";
+  $("arq-info").textContent = "📄 " + f.name + " · " + (f.size/1024/1024).toFixed(1) + " MB" + tipo +
+    (f.size > 1024*1024*1024 ? " · arquivo grande: o decodificador pode exigir bastante RAM" : "");
   $("btn-analisar-arq").disabled = false;
 }
 
-// abas
 $("aba-link").onclick = () => trocarAba("link");
 $("aba-arq").onclick = () => trocarAba("arq");
 function trocarAba(qual){
@@ -67,6 +67,51 @@ function trocarAba(qual){
   $("aba-arq").classList.toggle("ativa", qual === "arq");
   $("painel-link").hidden = qual !== "link";
   $("painel-arq").hidden = qual !== "arq";
+}
+
+// ---------- download de áudio por blocos Range (contorna teto de 4,5 MB da Vercel) ----------
+async function baixarAudioBlocos(url){
+  const base = API + "?mode=audio&url=" + encodeURIComponent(url);
+  const r0 = await fetch(base, { headers: { Range: "bytes=0-" + (CHUNK_BYTES - 1) } });
+  if (!r0.ok){
+    const j = await r0.json().catch(() => ({}));
+    throw new Error(j.error || ("Falha ao baixar áudio (HTTP " + r0.status + ")"));
+  }
+  const cr = r0.headers.get("Content-Range") || "";
+  const mTot = cr.match(/\/(\d+)$/);
+  if (r0.status !== 206 || !mTot){
+    // fallback: origem não informou tamanho/range — baixa direto
+    return await r0.arrayBuffer();
+  }
+  const total = +mTot[1];
+  const out = new Uint8Array(total);
+  const primeiro = new Uint8Array(await r0.arrayBuffer());
+  out.set(primeiro.subarray(0, Math.min(primeiro.length, total)), 0);
+  let baixados = primeiro.length;
+  const totalBlocos = Math.ceil(total / CHUNK_BYTES);
+  let proximo = 1, falha = null;
+  const atualizar = () => {
+    const ratio = Math.min(1, baixados / total);
+    prog(6 + ratio * 8, "Baixando áudio…", (baixados/1048576).toFixed(1) + " MB de " + (total/1048576).toFixed(1) + " MB");
+  };
+  atualizar();
+  async function worker(){
+    while (proximo < totalBlocos && !falha){
+      const idx = proximo++;
+      const ini = idx * CHUNK_BYTES, fim = Math.min(total, ini + CHUNK_BYTES) - 1;
+      try {
+        const r = await fetch(base, { headers: { Range: `bytes=${ini}-${fim}` } });
+        if (r.status !== 206 && r.status !== 200) throw new Error("HTTP " + r.status);
+        const buf = new Uint8Array(await r.arrayBuffer());
+        out.set(buf.subarray(0, Math.min(buf.length, fim - ini + 1)), ini);
+        baixados += Math.min(buf.length, fim - ini + 1);
+        atualizar();
+      } catch (e){ falha = e; }
+    }
+  }
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  if (falha) throw falha;
+  return out.buffer;
 }
 
 // ---------- áudio: decodificar para PCM 16 kHz mono ----------
@@ -89,7 +134,6 @@ async function paraPCM16k(buf){
   } finally { actx.close(); }
 }
 
-// energia RMS por segundo (0..1)
 function perfilEnergia(pcm){
   const n = Math.floor(pcm.length / 16000);
   const e = new Array(n).fill(0);
@@ -107,34 +151,50 @@ function perfilEnergia(pcm){
 let pipeWhisper = null;
 async function transcrever(pcm, durTotal){
   if (!pipeWhisper){
-    prog(20, "Carregando modelo Whisper…", "Primeira vez: ~75 MB; depois fica em cache do navegador.");
-    pipeWhisper = await pipeline("automatic-speech-recognition", "Xenova/whisper-tiny");
+    prog(16, "Carregando modelo Whisper…", "Primeira vez: ~75 MB; depois fica em cache do navegador.");
+    pipeWhisper = await pipeline("automatic-speech-recognition", "Xenova/whisper-tiny", {
+      progress_callback: (p) => {
+        if (p && p.status === "progress" && typeof p.progress === "number")
+          prog(16 + (p.progress / 100) * 9, "Baixando modelo Whisper…", Math.round(p.progress) + "%");
+      }
+    });
   }
-  prog(30, "Transcrevendo no navegador…", "Pode levar alguns minutos dependendo da duração.");
   const lang = langSel();
   const chunks = [];
-  const normalizarChunk = (x) => {
-    const c = Array.isArray(x) ? (Array.isArray(x[0]) ? x[0][0] : x[0]) : x;
-    if (c && c.text != null){
-      const t = String(c.text).trim();
-      if (t) chunks.push({ ini: (c.timestamp && c.timestamp[0]) || 0, fim: (c.timestamp && c.timestamp[1]) || 0, texto: t });
-    }
-  };
-  const saida = await pipeWhisper(pcm, {
-    chunk_length_s: 30, stride_length_s: 5, return_timestamps: true,
-    task: "transcribe", ...(lang ? { language: lang } : {}),
-    callback_function: (x) => {
-      // CORREÇÃO: em transformers.js o progresso vem em output[1].progress[0]
-      const t = (x && x[1] && x[1].progress && x[1].progress[0]) || 0;
-      prog(30 + (t / Math.max(1, durTotal)) * 45, undefined,
-        "Transcrevendo… " + fmtT(t) + " / " + fmtT(durTotal));
-    },
-    chunk_callback: normalizarChunk,   // libera memória chunk a chunk em vídeos longos
-  });
-  if (!chunks.length){
-    for (const c of (saida.chunks || [])){
-      const t = String(c.text || "").trim();
-      if (t) chunks.push({ ini: c.timestamp[0] || 0, fim: c.timestamp[1] || 0, texto: t });
+  // Processa em fatias de 10 min para manter a memória estável e o progresso real
+  // em vídeos de qualquer duração (sem limite artificial de 1h).
+  const SEG_S = 600;
+  const segSamples = SEG_S * 16000;
+  const nSeg = Math.max(1, Math.ceil(pcm.length / segSamples));
+  const saltoS = 20; // janela de 30s com stride 5s => salto de ~20s
+  let janelasFeitas = 0;
+  const totalJanelas = Math.max(1, Math.ceil(durTotal / saltoS));
+
+  for (let s = 0; s < nSeg; s++){
+    const off = s * SEG_S;
+    const sub = pcm.subarray(s * segSamples, Math.min(pcm.length, (s + 1) * segSamples));
+    const saida = await pipeWhisper(sub, {
+      chunk_length_s: 30, stride_length_s: 5, return_timestamps: true,
+      task: "transcribe", ...(lang ? { language: lang } : {}),
+      chunk_callback: () => {
+        // No transformers.js 2.17 chunk_callback recebe tokens crus, sem texto.
+        // Usamos apenas para contar janelas processadas (progresso real); o texto
+        // com timestamps corretos vem de saida.chunks ao final de cada segmento.
+        janelasFeitas++;
+        const pct = Math.min(100, Math.round((janelasFeitas / totalJanelas) * 100));
+        prog(26 + (janelasFeitas / totalJanelas) * 50, "Transcrevendo com Whisper…",
+          pct + "% · trecho " + fmtT(off) + " / " + fmtT(durTotal));
+      },
+    });
+    if (Array.isArray(saida.chunks) && saida.chunks.length){
+      for (const c of saida.chunks){
+        const t = String(c.text || "").trim();
+        const t0 = Array.isArray(c.timestamp) ? (c.timestamp[0] ?? 0) : 0;
+        const t1 = Array.isArray(c.timestamp) ? (c.timestamp[1] ?? (t0 + 5)) : (t0 + 5);
+        if (t) chunks.push({ ini: off + t0, fim: off + (t1 > t0 ? t1 : t0 + 2), texto: t });
+      }
+    } else if (saida && saida.text && saida.text.trim()){
+      chunks.push({ ini: off, fim: off + Math.min(SEG_S, durTotal - off), texto: saida.text.trim() });
     }
   }
   return chunks;
@@ -148,7 +208,7 @@ function pontuar(texto){
   const exc = (texto.match(/!/g) || []).length;
   p += Math.min(0.2, exc * 0.05);
   if (/[A-ZÁÉÍÓÚÃÕÇ]{4,}/.test(texto)) p += 0.1;
-  if (texto.trim().endsWith("?")) p += 0.08; // perguntas são bons ganchos
+  if (texto.trim().endsWith("?")) p += 0.08;
   return Math.min(1, p);
 }
 function energiaMedia(energia, ini, fim){
@@ -159,23 +219,31 @@ function energiaMedia(energia, ini, fim){
 }
 function encontrarMomentos(chunks, energia, qtd, durTotal){
   const cand = [];
-  for (const c of chunks){
-    const ini = Math.max(0, c.ini - 2);
-    let fim = Math.min(durTotal, c.fim + 4);
-    const dur = fim - ini;
-    if (dur < 4) continue;
-    const alvo = Math.min(45, Math.max(25, dur));
-    fim = ini + alvo; // CORREÇÃO: usar a duração ajustada (antes ficava fora de sincronia com o score)
-    if (fim > durTotal) continue;
-    const score = 0.55 * energiaMedia(energia, ini, fim) + 0.45 * pontuar(c.texto);
-    cand.push({ ini, fim, score, texto: c.texto });
+  const vistos = new Set();
+  for (let i = 0; i < chunks.length; i++){
+    let ini = Math.max(0, chunks[i].ini - 2);
+    if (durTotal - ini < 30) ini = Math.max(0, durTotal - 30);
+    const fim = Math.min(durTotal, ini + 30);
+    if (fim - ini < 10) continue;
+    const chave = Math.round(ini / 10);
+    if (vistos.has(chave)) continue;
+    vistos.add(chave);
+    const texto = chunks.filter(x => x.fim > ini && x.ini < fim).map(x => x.texto).join(" ");
+    const score = 0.55 * energiaMedia(energia, ini, fim) + 0.45 * pontuar(texto);
+    cand.push({ ini, fim, score, texto });
   }
   cand.sort((a, b) => b.score - a.score);
   const escolhidos = [];
+  // 1ª passada: sem sobreposição de conteúdo (sem exigir margem extra de 20s)
   for (const c of cand){
     if (escolhidos.length >= qtd) break;
-    if (escolhidos.some(e => !(c.fim + 20 < e.ini || c.ini > e.fim + 20))) continue;
+    if (escolhidos.some(e => c.ini < e.fim && c.fim > e.ini)) continue;
     escolhidos.push(c);
+  }
+  // 2ª passada: se o vídeo for curto e ainda faltar quantidade, completa com os próximos melhores
+  for (const c of cand){
+    if (escolhidos.length >= qtd) break;
+    if (!escolhidos.includes(c)) escolhidos.push(c);
   }
   escolhidos.sort((a, b) => a.ini - b.ini);
   return escolhidos.map((c, i) => {
@@ -192,12 +260,12 @@ function desenharTimeline(){
   const cv = $("timeline"), ctx = cv.getContext("2d");
   const W = cv.width = cv.clientWidth * (window.devicePixelRatio || 1);
   const H = cv.height = 70 * (window.devicePixelRatio || 1);
-  const e = DADOS.energia, n = Math.max(1, e.length), bw = W / n;
+  const e = DADOS.energia, n = Math.max(1, DADOS.info ? DADOS.info.duration : e.length), bw = W / n;
   ctx.clearRect(0, 0, W, H);
-  for (let i = 0; i < n; i++){
+  for (let i = 0; i < e.length; i++){
     const h = Math.max(2, e[i] * (H - 20));
     ctx.fillStyle = "#2a2d33";
-    ctx.fillRect(i * bw, H - h, Math.max(1, bw - 1), h);
+    ctx.fillRect((i / n) * W, H - h, Math.max(1, (W / n) - 0.5), h);
   }
   for (const c of DADOS.clips){
     if (!c.sel) continue;
@@ -212,6 +280,7 @@ function desenharTimeline(){
 
 function renderClips(){
   const id = DADOS.modo === "link" ? ytId($("url").value) : null;
+  const durTot = DADOS.info ? DADOS.info.duration : 3600;
   $("clips").innerHTML = "";
   for (const c of DADOS.clips){
     const el = document.createElement("div");
@@ -230,34 +299,41 @@ function renderClips(){
       '<label class="clip-check"><input type="checkbox" ' + (c.sel ? "checked" : "") + ' data-campo="sel"> incluir no export</label></div>' +
       preview +
       '<label>Gancho (texto que aparece no topo do clip)</label>' +
-      '<input type="text" maxlength="80" data-campo="hook" value="' + c.hook.replace(/"/g,"&quot;") + '">' +
+      '<input type="text" maxlength="80" data-campo="hook" value="' + esc(c.hook) + '">' +
       '<label>Legendas (uma frase por linha; sincronizadas por bloco)</label>' +
-      '<textarea data-campo="legenda" rows="3">' + c.legenda + '</textarea>' +
+      '<textarea data-campo="legenda" rows="3">' + esc(c.legenda) + '</textarea>' +
       '<div class="faixas"><label>Início <input type="range" min="0" max="' + Math.max(0, c.fim - 10) +
         '" value="' + c.ini + '" data-campo="ini"><span class="faixa-val" data-val="ini">' + fmtT(c.ini) + '</span></label>' +
-      '<label>Fim <input type="range" min="' + (c.ini + 10) + '" max="' + Math.min(DADOS.info.duration, c.ini + 180) +
+      '<label>Fim <input type="range" min="' + (c.ini + 10) + '" max="' + Math.max(c.ini + 10, Math.min(durTot, c.ini + 180)) +
         '" value="' + c.fim + '" data-campo="fim"><span class="faixa-val" data-val="fim">' + fmtT(c.fim) + '</span></label></div>' +
       '<div class="status" data-status></div>';
+    const inIni = el.querySelector('[data-campo="ini"]');
+    const inFim = el.querySelector('[data-campo="fim"]');
+    const atualizarPreview = () => {
+      const vid = el.querySelector("video");
+      if (vid) vid.src = DADOS.videoUrl + "#t=" + c.ini + "," + c.fim;
+    };
     el.querySelectorAll("[data-campo]").forEach(inp => {
       inp.addEventListener("input", () => {
         const campo = inp.dataset.campo;
-        if (campo === "sel") c.sel = inp.checked;
+        if (campo === "sel"){ c.sel = inp.checked; desenharTimeline(); }
         else if (campo === "hook") c.hook = inp.value;
         else if (campo === "legenda") c.legenda = inp.value;
         else if (campo === "ini"){
-          c.ini = +inp.value;
+          c.ini = Math.min(+inp.value, c.fim - 10);
+          inFim.min = c.ini + 10;
           el.querySelector('[data-val="ini"]').textContent = fmtT(c.ini);
-          el.querySelector('[data-campo="fim"]').min = c.ini + 10;
           desenharTimeline();
         } else if (campo === "fim"){
-          c.fim = +inp.value;
+          c.fim = Math.max(+inp.value, c.ini + 10);
+          inIni.max = Math.max(0, c.fim - 10);
           el.querySelector('[data-val="fim"]').textContent = fmtT(c.fim);
-          el.querySelector('[data-campo="ini"]').max = Math.max(0, c.fim - 10);
           desenharTimeline();
         }
       });
+      if (inp.dataset.campo === "ini" || inp.dataset.campo === "fim")
+        inp.addEventListener("change", atualizarPreview);
     });
-    // prévia local: recorta com media fragment e pausa no fim
     const vid = el.querySelector("video");
     if (vid){
       vid.src = DADOS.videoUrl + "#t=" + c.ini + "," + c.fim;
@@ -296,12 +372,12 @@ function desenharFrame(ctx, v, W, H, clip, formato, t){
   const vw = v.videoWidth, vh = v.videoHeight;
   if (!vw) { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H); return; }
   if (formato === "9:16"){
-    const cw = vh * 9 / 16, ch = vh;
+    const cw = Math.min(vw, vh * 9 / 16), ch = vh;
     const sx = Math.max(0, (vw - cw) / 2), sy = 0;
     ctx.drawImage(v, sx, sy, cw, ch, 0, 0, W, H);
   } else {
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
-    const esc = Math.min(W / vw, H / vh), dw = vw * esc, dh = vh * esc;
+    const esc2 = Math.min(W / vw, H / vh), dw = vw * esc2, dh = vh * esc2;
     ctx.drawImage(v, (W - dw) / 2, (H - dh) / 2, dw, dh);
   }
   ctx.textAlign = "center";
@@ -309,8 +385,7 @@ function desenharFrame(ctx, v, W, H, clip, formato, t){
     ctx.font = "800 " + Math.round(H * 0.055) + "px system-ui, Arial";
     ctx.lineWidth = Math.round(H * 0.009); ctx.strokeStyle = "rgba(0,0,0,.85)";
     ctx.fillStyle = "#fff";
-    const linhas = quebrar(ctx, clip.hook, W * 0.86);
-    linhas.forEach((l, i) => {
+    quebrar(ctx, clip.hook, W * 0.86).forEach((l, i) => {
       const y = H * 0.1 + i * Math.round(H * 0.065);
       ctx.strokeText(l, W / 2, y); ctx.fillText(l, W / 2, y);
     });
@@ -331,23 +406,26 @@ function gravarClip(clip, formato){
   return new Promise((resolve, reject) => {
     const v = document.createElement("video");
     v.crossOrigin = "anonymous"; v.src = DADOS.videoUrl; v.preload = "auto";
-    let timer = null, rec = null, raf = 0, actx = null;
+    let timer = null, rec = null, raf = 0, actx = null, iniciou = false, pronto = false;
+    const timeout = setTimeout(() => { if (!pronto){ limpar(); reject(new Error("Tempo esgotado ao carregar o trecho do vídeo.")); } }, 120000);
     const limpar = () => {
+      clearTimeout(timeout);
       clearInterval(timer); cancelAnimationFrame(raf);
       try { v.pause(); v.removeAttribute("src"); v.load(); } catch(e){}
-      // CORREÇÃO: fechar AudioContext — antes vazava um contexto por clip exportado
       if (actx){ actx.close().catch(()=>{}); actx = null; }
     };
-    v.onerror = () => { limpar(); reject(new Error("não foi possível carregar o vídeo (formato indisponível para proxy)")); };
+    v.onerror = () => { if (!iniciou){ limpar(); reject(new Error("não foi possível carregar o vídeo para exportação")); } };
     v.onloadedmetadata = () => { v.currentTime = Math.max(0, clip.ini); };
     v.onseeked = async () => {
+      if (iniciou) return; // evita disparo duplicado do seek
+      iniciou = true;
       try {
         const W = formato === "9:16" ? 720 : 1280, H = formato === "9:16" ? 1280 : 720;
         const cv = document.createElement("canvas"); cv.width = W; cv.height = H;
         const ctx = cv.getContext("2d");
         const stream = cv.captureStream(30);
         actx = new (window.AudioContext || window.webkitAudioContext)();
-        await actx.resume(); // necessário dentro do gesto do usuário
+        await actx.resume();
         const dest = actx.createMediaStreamDestination();
         actx.createMediaElementSource(v).connect(dest);
         dest.stream.getAudioTracks().forEach(tr => stream.addTrack(tr));
@@ -356,14 +434,14 @@ function gravarClip(clip, formato){
         rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4000000 });
         const partes = [];
         rec.ondataavailable = (e) => { if (e.data.size) partes.push(e.data); };
-        rec.onstop = () => { limpar(); resolve(new Blob(partes, { type: "video/webm" })); };
-        const loop = () => { desenharFrame(ctx, v, W, H, clip, formato, v.currentTime); raf = requestAnimationFrame(loop); };
-        loop();
-        await v.play();
+        rec.onstop = () => { pronto = true; limpar(); resolve(new Blob(partes, { type: "video/webm" })); };
+        loopDraw();
+        function loopDraw(){ desenharFrame(ctx, v, W, H, clip, formato, v.currentTime); raf = requestAnimationFrame(loopDraw); }
         rec.start(500);
+        await v.play();
         timer = setInterval(() => {
           if (v.currentTime >= clip.fim - 0.15 || v.ended){
-            clearInterval(timer); rec.stop();
+            clearInterval(timer); if (rec.state !== "inactive") rec.stop();
           }
         }, 150);
       } catch (e){ limpar(); reject(e); }
@@ -374,36 +452,38 @@ async function exportar(){
   const clips = DADOS.clips.filter(c => c.sel);
   if (!clips.length){ $("export-status").textContent = "Selecione ao menos um clip."; return; }
   if (!DADOS.temVideo){
-    $("export-status").textContent = "Este conteúdo não tem trilha de vídeo — exporte só as legendas/ganchos copiando os campos acima.";
+    $("export-status").textContent = "Este conteúdo não tem trilha de vídeo — exporte copiando os ganchos/legendas ou converta um vídeo em MP4.";
     return;
   }
   if (!mimeSuportado()){ $("export-status").textContent = "Este navegador não suporta gravação de vídeo (MediaRecorder). Use Chrome ou Edge."; return; }
   $("btn-exportar").disabled = true;
   const formato = $("formato").value;
   const status = $("export-status");
-  for (const c of clips){
-    const marcar = (txt, cls) => { if (c._st){ c._st.textContent = txt; c._st.className = "status " + (cls || ""); } };
-    try {
-      marcar("⏳ gravando… (reproduzindo " + (c.fim - c.ini) + "s em tempo real)");
-      const blob = await gravarClip(c, formato);
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "clip-" + c.n + "-" + c.hook.replace(/[^\w\sà-úÀ-Ú]/g, "").trim().slice(0, 30).replace(/\s+/g, "-").toLowerCase() + ".webm";
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-      marcar("✓ baixado (" + Math.round(blob.size / 1024 / 1024 * 10) / 10 + " MB)", "ok");
-    } catch (e){
-      marcar("✗ " + (e.message || e), "erro");
+  try {
+    for (const c of clips){
+      const marcar = (txt, cls) => { if (c._st){ c._st.textContent = txt; c._st.className = "status " + (cls || ""); } };
+      try {
+        marcar("⏳ gravando… (reproduzindo " + (c.fim - c.ini) + "s em tempo real)");
+        const blob = await gravarClip(c, formato);
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "clip-" + c.n + "-" + c.hook.replace(/[^\w\sà-úÀ-Ú]/g, "").trim().slice(0, 30).replace(/\s+/g, "-").toLowerCase() + ".webm";
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        marcar("✓ baixado (" + Math.round(blob.size / 1024 / 1024 * 10) / 10 + " MB)", "ok");
+      } catch (e){
+        marcar("✗ " + (e.message || e), "erro");
+      }
     }
+    status.textContent = "Exportação concluída. Para MP4/H.264: ffmpeg -i clip.webm clip.mp4 (ou HandBrake).";
+  } finally {
+    $("btn-exportar").disabled = false;
   }
-  status.textContent = "Exportação concluída. Para MP4/H.264: ffmpeg -i clip.webm clip.mp4 (ou HandBrake).";
-  $("btn-exportar").disabled = false;
 }
 
 // ---------- fluxo principal ----------
 async function nucleo(pcm, durTotal, baseProg){
   DADOS.energia = perfilEnergia(pcm);
-  prog(baseProg + 2, "Transcrevendo com Whisper…", "Modelo carrega uma vez e fica em cache.");
   const chunks = await transcrever(pcm, durTotal);
   if (!chunks.length) throw new Error("Não foi possível transcrever (áudio sem fala clara?).");
   DADOS.chunks = chunks;
@@ -422,26 +502,23 @@ async function analisarLink(){
   $("s-res").hidden = true;
   try {
     DADOS.modo = "link"; DADOS.arquivo = null;
-    prog(2, "Buscando vídeo…");
+    prog(2, "Buscando vídeo…", "Consultando formatos disponíveis no YouTube.");
     const info = await fetchJson(API + "?mode=info&url=" + encodeURIComponent(url));
-    if (info.duration > 3600) throw new Error("Vídeo muito longo (máx. 1h nesta versão).");
+    // Limite artificial de 1h removido — o processamento agora é fatiado em blocos de 10 min.
     DADOS.info = info;
-    prog(6, "Baixando áudio para transcrição…", info.title);
-    const respAudio = await fetch(API + "?mode=audio&url=" + encodeURIComponent(url));
-    if (!respAudio.ok){
-      const j = await respAudio.json().catch(() => ({}));
-      throw new Error(j.error || ("Falha ao baixar áudio (HTTP " + respAudio.status + ")"));
-    }
-    const ab = await respAudio.arrayBuffer();
+    prog(5, "Iniciando download do áudio…", info.title);
+    const ab = await baixarAudioBlocos(url);
     prog(14, "Decodificando áudio…");
     const pcm = await paraPCM16k(ab);
-    const chunks = await nucleo(pcm, info.duration, 14);
+    const durReal = Math.max(info.duration || 0, Math.round(pcm.length / 16000));
+    DADOS.info.duration = durReal;
+    const chunks = await nucleo(pcm, durReal, 14);
 
     $("v-thumb").hidden = false;
     $("v-thumb-ph").hidden = true;
     $("v-thumb").src = info.thumb;
     $("v-titulo").textContent = info.title;
-    $("v-meta").textContent = fmtT(info.duration) + " · " + chunks.length + " blocos transcritos" +
+    $("v-meta").textContent = fmtT(durReal) + " · " + chunks.length + " blocos transcritos" +
       (info.ok360 ? "" : " · (sem proxy de vídeo: só preview)");
     $("export-status").textContent = "";
     $("s-res").hidden = false;
@@ -449,7 +526,7 @@ async function analisarLink(){
     DADOS.videoUrl = info.ok360 ? API + "?mode=video&url=" + encodeURIComponent(url) : null;
     renderClips(); desenharTimeline();
     if (!info.ok360)
-      $("export-status").textContent = "Aviso: este vídeo não tem formato progressivo acessível — a exportação pode falhar; o preview continua funcionando.";
+      $("export-status").textContent = "Aviso: este vídeo não tem formato progressivo acessível — o preview continua funcionando.";
   } catch (e){
     prog(0, "Erro", e.message || String(e));
     alert(e.message || e);
@@ -469,7 +546,7 @@ async function analisarArquivo(){
     prog(6, "Decodificando áudio…");
     const pcm = await paraPCM16k(ab);
     const durTotal = Math.round(pcm.length / 16000);
-    if (durTotal < 15) throw new Error("Áudio muito curto (mín. ~15s) para encontrar momentos.");
+    if (durTotal < 5) throw new Error("Áudio muito curto (mínimo de ~5s) para encontrar momentos.");
     const isAudioOnly = f.type.startsWith("audio/") || /\.(mp3|wav|ogg|flac|m4a)$/i.test(f.name);
     DADOS.info = { title: f.name, duration: durTotal, thumb: "" };
     const chunks = await nucleo(pcm, durTotal, 14);
@@ -482,6 +559,7 @@ async function analisarArquivo(){
     $("export-status").textContent = "";
     $("s-res").hidden = false;
     DADOS.temVideo = !isAudioOnly;
+    if (DADOS.videoUrl && DADOS.modo === "arquivo") { try { URL.revokeObjectURL(DADOS.videoUrl); } catch(e){} }
     DADOS.videoUrl = URL.createObjectURL(f);
     renderClips(); desenharTimeline();
     if (isAudioOnly)

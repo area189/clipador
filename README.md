@@ -1,70 +1,61 @@
-# Clipador IA (Área 189) — v0.2
+# Clipador IA (Área 189) — v0.3 (desbloqueado e corrigido)
 
-Cole o link de uma live/vídeo do YouTube **ou envie um arquivo** do seu computador
-e receba automaticamente os melhores momentos em formato de clip vertical (9:16)
-ou horizontal (16:9), com gancho e legendas automáticas, prontos para
-Shorts / TikTok / Reels.
+Cole o link de um vídeo/live (com replay disponível) do YouTube **ou envie um arquivo** do seu computador
+e receba os melhores momentos em 9:16 ou 16:9, com gancho e legendas, prontos para exportar em `.webm`.
 
-## Novidades da v0.2 (erros corrigidos)
+## Como rodar (recomendado: servidor local, sem as travas da Vercel)
 
-- **Envio de arquivo**: MP4, WebM, MKV, MOV, MP3, WAV, M4A… até ~2 GB. Todo o
-  processamento (transcrição, momentos, legendas e exportação) acontece
-  localmente no navegador — nada sobe para a rede.
-- **Erro corrigido**: callback de progresso do Whisper lia `x[0].progress`
-  (sempre `undefined`); o correto em transformers.js é `output[1].progress[0]`.
-  Agora a barra de progresso da transcrição funciona de verdade.
-- **Erro corrigido**: `encontrarMomentos` calculava a duração ajustada do clip
-  (`alvo`) mas gravava o `fim` antigo — clipes ficavam fora de sincronia com o
-  score. Corrigido para usar `fim = ini + alvo`.
-- **Erro corrigido**: proxy de vídeo (`api/download.py`) não repassava o header
-  `Range`. Sem isso o `<video>` não conseguia dar seek e a exportação falhava.
-  Agora repassa Range e responde `206/Content-Range`.
-- **Erro corrigido**: vazamento de `AudioContext` na exportação (um contexto
-  novo por clip, nunca fechado). Agora fecha ao terminar + `actx.resume()`
-  dentro do gesto do usuário (política de autoplay).
-- **Melhoria**: `chunk_callback` do Whisper libera memória chunk a chunk em
-  vídeos longos; reamostragem PCM agora faz média em vez de decimação simples
-  (menos aliasing); faixas de início/fim agora atualizam os limites uma da outra;
-  seleção de idioma (PT/EN/ES/auto); perguntas entram como gancho; prévia local
-  com media fragment `#t=ini,fim` e pausa automática no fim; tratamento de
-  `BrokenPipeError` no proxy (seek cancela a conexão — é normal).
+O servidor local usa Python puro + `yt-dlp`, sem limite de 4,5 MB por resposta nem de 60 segundos:
 
-## Como funciona
-
-| Etapa | Onde roda |
-|---|---|
-| Download do áudio/vídeo (yt-dlp) | Função serverless Python na Vercel (`api/download.py`) — apenas para links |
-| Transcrição (Whisper) | No navegador, via transformers.js (Xenova) — sem custo de API |
-| Detecção de momentos | No navegador: energia de áudio (RMS) + palavras-chave na transcrição |
-| Preview | YouTube embutido (links) ou `<video>` local (arquivos) |
-| Exportação | Canvas + MediaRecorder: crop 9:16/16:9, gancho e legendas queimados → .webm |
-
-## Deploy na Vercel
-
-1. Suba este projeto para um repositório GitHub (ou compacte e arraste em https://vercel.com/new).
-2. A Vercel detecta `api/download.py` + `requirements.txt` automaticamente (runtime Python).
-3. Pronto. Nenhuma variável de ambiente é necessária.
-
-## Limitações
-
-- Apenas vídeos públicos do YouTube, de preferência até 1h.
-- Exportação em .webm (VP8/VP9) e em tempo real (um clip de 30s grava em 30s).
-  Para MP4: `ffmpeg -i clip.webm clip.mp4` ou HandBrake.
-- A qualidade da exportação segue o formato progressivo 360p do YouTube.
-- Arquivos enviados: navegadores não decodificam todos os codecs (ex.: MKV com
-  AC3 pode falhar no Chrome). Em caso de erro, converta para MP4/H.264+AAC antes.
-- A transcrição usa whisper-tiny (multilíngue); o primeiro carregamento baixa
-  ~75 MB e fica em cache do navegador.
-- Baixar vídeos do YouTube pode violar os Termos de Serviço da plataforma.
-  Use apenas com conteúdo próprio ou devidamente autorizado.
-
-## Estrutura
-
+```bash
+pip install -r requirements.txt
+python3 server.py
 ```
-index.html        interface (link ou arquivo)
-css/style.css     tema escuro + abas e dropzone
-js/app.js         fluxo completo (áudio → whisper → momentos → preview/export)
-api/download.py   proxy yt-dlp (info / audio / video, com suporte a Range)
-requirements.txt  yt-dlp
-vercel.json       maxDuration da função + headers
-```
+
+Abra **http://localhost:8000** no **Chrome ou Edge** (necessários para MediaRecorder na exportação).
+
+### Se o YouTube pedir "Sign in to confirm you're not a bot" (anti-bot)
+
+IPs de nuvem (Vercel, AWS etc.) e às vezes redes compartilhadas sofrem esse bloqueio do YouTube. Soluções:
+
+1. **Rodar via `python3 server.py`** no seu computador (IP residencial costuma passar direto).
+2. Exportar seus cookies do YouTube (extensão "Get cookies.txt LOCALLY" no Chrome, estando logado no YouTube)
+   e salvar o arquivo como **`cookies.txt` na raiz deste projeto** (já está no `.gitignore` — não suba para o GitHub).
+3. Na Vercel: cadastrar o conteúdo de `cookies.txt` na variável de ambiente **`YOUTUBE_COOKIES`** (Settings → Environment Variables).
+4. Opcional: variável `YOUTUBE_PLAYER_CLIENT` (ex.: `android,web`) para mudar o cliente usado pelo yt-dlp.
+
+## O que estava bloqueando e foi corrigido
+
+- **Desvio do site inteiro para o Python**: `pyproject.toml` tinha `[tool.vercel] entrypoint`, fazendo a função
+  serverless servir HTML/JS/CSS e derrubando rotas estáticas. Removido; a Vercel volta a servir os arquivos estáticos pela CDN.
+- **Teto de resposta de ~4,5 MB da Vercel**: o proxy antigo tentava despejar o áudio/vídeo inteiro de uma vez e a
+  requisição morria. Agora o proxy sempre responde blocos de **até 4 MiB com `206 Partial Content`** e o navegador
+  baixa o áudio em **4 conexões paralelas** (barras de progresso em MB reais). O `<video>` também recebe `Content-Type`
+  correto de mídia para tocar e dar seek.
+- **Limite artificial de 1h nos links e de 2 GB nos arquivos**: removidos. A transcrição agora roda em **segmentos
+  de 10 minutos**, mantendo a memória sob controle em vídeos longos (o limite real passa a ser a RAM do navegador).
+- **Whisper não transcrevia por callback (bug da v0.2)**: no `transformers.js` 2.17, `chunk_callback` recebe **tokens crus**
+  (`{tokens, stride}`), não objetos `{text}`. O código tentava ler `c.text` do callback e nunca coletava nada.
+  Agora os textos e timestamps vêm de `saida.chunks` (que tem timestamps corretos) e o `chunk_callback` é usado
+  só para contar as janelas processadas — dando **progresso real** de 26% a 76%.
+- **Momentos perto do fim descartados**: antes `if (fim > durTotal) continue` jogava fora os trechos do final do vídeo.
+  Corrigido com ajuste de janela e `fim = min(durTotal, ...)`. A regra anti-sobreposição exigia 20s de margem extra,
+  impedindo achar a quantidade pedida em vídeos curtos — agora usa apenas sobreposição real de conteúdo (e completa a cota).
+- **Seek/preview e faixas de início/fim**: slider de início/fim não atualizava a prévia e podia cruzar os limites.
+  Corrigido, com escape de HTML nos textos (evita quebrar o card com aspas/`<`).
+- **Exportação travando para sempre**: adicionado guarda contra `seeked` duplo, timeout de carregamento e reabilitação
+  garantida do botão em `finally`.
+
+## Deploy na Vercel (opcional)
+
+1. Suba os arquivos para um repositório GitHub (sem `cookies.txt`) e importe na Vercel.
+2. Se o YouTube bloquear o IP da Vercel com anti-bot, configure `YOUTUBE_COOKIES` — ou prefira o `server.py` local,
+   que é mais rápido e não tem teto de download/timeout.
+
+## Limitações naturais (não são bloqueios do código)
+
+- Exportação em `.webm` (VP8/VP9 + Opus), gravada em tempo real pelo navegador. Para MP4:
+  `ffmpeg -i clip.webm clip.mp4`.
+- A qualidade da imagem exportada de links segue o formato progressivo (até 360p) acessível sem mesclagem ffmpeg no servidor.
+- MKV com áudio AC3/EAC3 pode não ser decodificado pelo Chrome; nesses casos converta antes:
+  `ffmpeg -i entrada.mkv -c:v copy -c:a aac saida.mp4`.
