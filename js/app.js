@@ -1,6 +1,10 @@
 // Clipador IA Pro v0.4 — link/arquivo → áudio → Whisper → momentos → preview/export profissional
 import { pipeline, env } from "@xenova/transformers";
 env.allowLocalModels = false;
+// Evita que o ONNX/WASM ocupe 100% de TODOS os núcleos e congele o Fedora/KDE e o navegador.
+if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
+  env.backends.onnx.wasm.numThreads = 2;
+}
 
 const $ = (id) => document.getElementById(id);
 const API = "/api/download";
@@ -180,7 +184,7 @@ async function transcrever(pcm, durTotal){
   const pipe = pipeCache[modelo];
   const lang = langSel();
   const chunks = [];
-  const SEG_S = 600, segSamples = SEG_S * 16000;
+  const SEG_S = 300, segSamples = SEG_S * 16000;
   const nSeg = Math.max(1, Math.ceil(pcm.length / segSamples));
   const saltoS = 20;
   let janelasFeitas = 0;
@@ -209,6 +213,8 @@ async function transcrever(pcm, durTotal){
     } else if (saida && saida.text && saida.text.trim()){
       chunks.push({ ini: off, fim: off + Math.min(SEG_S, durTotal - off), texto: saida.text.trim() });
     }
+    // Pausa curta entre segmentos para a interface respirar e o KDE/navegador não travarem
+    await new Promise(r => setTimeout(r, 80));
   }
   chunks.sort((a, b) => a.ini - b.ini);
   return chunks;
@@ -301,7 +307,7 @@ function renderClips(){
       preview = '<iframe class="clip-preview" src="https://www.youtube.com/embed/' + id +
         '?start=' + c.ini + "&end=" + c.fim + '&rel=0" allow="autoplay; encrypted-media" allowfullscreen loading="lazy"></iframe>';
     } else if (DADOS.temVideo){
-      preview = '<video class="clip-preview" preload="metadata" playsinline></video>';
+      preview = '<video class="clip-preview" preload="none" controls playsinline></video>';
     }
     el.innerHTML =
       '<div class="clip-top"><span class="clip-num">' + c.n + '</span>' +
@@ -637,6 +643,13 @@ function exportarTodosSRT(){
 }
 
 // ---------- fluxo principal ----------
+function cortarParaAnalise(pcm){
+  const maxMin = +($("limiteMin") ? $("limiteMin").value : 30);
+  if (!maxMin || pcm.length <= maxMin * 60 * 16000)
+    return { pcm, dur: Math.round(pcm.length / 16000), cortado: false };
+  const sub = pcm.slice(0, maxMin * 60 * 16000); // slice cria array compacto e solta o buffer original
+  return { pcm: sub, dur: maxMin * 60, cortado: true };
+}
 async function nucleo(pcm, durTotal){
   DADOS.energia = perfilEnergia(pcm);
   const chunks = await transcrever(pcm, durTotal);
@@ -649,6 +662,18 @@ async function nucleo(pcm, durTotal){
   prog(100, "Pronto!", DADOS.clips.length + " clips encontrados. Revise ganchos, legendas e enquadramento antes de exportar.");
   return chunks;
 }
+let MODO_LOCAL = null;
+async function checarServidorLocal(){
+  if (MODO_LOCAL !== null) return MODO_LOCAL;
+  try { const r = await fetch("/api/local-status"); MODO_LOCAL = r.ok; }
+  catch (e){ MODO_LOCAL = false; }
+  return MODO_LOCAL;
+}
+function maxMinAnalise(){
+  const el = $("limiteMin");
+  return el ? (parseFloat(el.value) || 0) : 30;
+}
+
 async function analisarLink(){
   const url = $("url").value.trim();
   if (!ytId(url)){ alert("Cole um link válido do YouTube."); return; }
@@ -657,16 +682,35 @@ async function analisarLink(){
     DADOS.modo = "link"; DADOS.arquivo = null;
     prog(2, "Buscando vídeo…", "Consultando formatos disponíveis no YouTube.");
     const info = await fetchJson(API + "?mode=info&url=" + encodeURIComponent(url));
+    let pcm, durAnalise, durOriginal = info.duration || 0;
+    if (await checarServidorLocal()){
+      // MODO LOCAL: yt-dlp + FFmpeg no Python decodificam só os minutos seguros fora do Chrome.
+      // Não chama decodeAudioData — evita crash do serviço de áudio do navegador em lives longas.
+      prog(5, "Extraindo áudio leve no seu PC…", "yt-dlp + FFmpeg convertem só os minutos selecionados para 16 kHz mono (pode levar alguns minutos na 1ª vez).");
+      const r = await fetch("/api/local-pcm?maxMin=" + maxMinAnalise() + "&url=" + encodeURIComponent(url));
+      if (!r.ok){
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error || ("Falha ao converter áudio local (HTTP " + r.status + ")"));
+      }
+      const buf = await r.arrayBuffer();
+      pcm = new Float32Array(buf);
+      durAnalise = Math.round(pcm.length / 16000);
+    } else {
+      const ab = await baixarAudioBlocos(url);
+      prog(14, "Decodificando áudio…");
+      const pcmFull = await paraPCM16k(ab);
+      const corte = cortarParaAnalise(pcmFull);
+      pcm = corte.pcm; durAnalise = corte.dur;
+      durOriginal = Math.max(durOriginal, Math.round(pcmFull.length / 16000));
+    }
     DADOS.info = info;
-    const ab = await baixarAudioBlocos(url);
-    prog(14, "Decodificando áudio…");
-    const pcm = await paraPCM16k(ab);
-    const durReal = Math.max(info.duration || 0, Math.round(pcm.length / 16000));
-    DADOS.info.duration = durReal;
-    const chunks = await nucleo(pcm, durReal);
+    DADOS.info.duration = durAnalise;
+    const chunks = await nucleo(pcm, durAnalise);
     $("v-thumb").hidden = false; $("v-thumb-ph").hidden = true; $("v-thumb").src = info.thumb;
     $("v-titulo").textContent = info.title;
-    $("v-meta").textContent = fmtT(durReal) + " · " + chunks.length + " blocos transcritos";
+    const corteMsg = (durOriginal && durAnalise < durOriginal - 3)
+      ? "Analisados primeiros " + fmtT(durAnalise) + " (total " + fmtT(durOriginal) + ") · " : fmtT(durAnalise) + " · ";
+    $("v-meta").textContent = corteMsg + chunks.length + " blocos transcritos";
     $("export-status").textContent = info.ok360 ? "" : "Sem vídeo progressivo acessível para proxy: preview disponível, exportação de imagem indisponível.";
     $("s-res").hidden = false;
     DADOS.temVideo = !!info.ok360;
@@ -684,16 +728,36 @@ async function analisarArquivo(){
   $("btn-analisar-arq").disabled = true; $("s-res").hidden = true;
   try {
     DADOS.modo = "arquivo";
-    prog(2, "Lendo arquivo local…", f.name);
-    const pcm = await paraPCM16k(await f.arrayBuffer());
-    const durTotal = Math.round(pcm.length / 16000);
-    if (durTotal < 5) throw new Error("Áudio muito curto (mínimo de ~5s).");
     const isAudioOnly = f.type.startsWith("audio/") || /\.(mp3|wav|ogg|flac|m4a)$/i.test(f.name);
+    let pcm, durTotal, durOriginal;
+    if (await checarServidorLocal()){
+      // Envia o arquivo em stream para o Python (sem ler GB na RAM do navegador) e recebe PCM 16 kHz mono
+      prog(3, "Convertendo arquivo com FFmpeg no seu PC…", f.name + " — decodificação feita fora do navegador (muito mais leve).");
+      const ext = (f.name.split(".").pop() || "mp4");
+      const r = await fetch("/api/local-pcm-upload?maxMin=" + maxMinAnalise() + "&ext=" + encodeURIComponent(ext), {
+        method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: f
+      });
+      if (!r.ok){
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error || ("Falha na conversão do arquivo (HTTP " + r.status + ")"));
+      }
+      pcm = new Float32Array(await r.arrayBuffer());
+      durTotal = Math.round(pcm.length / 16000);
+      durOriginal = durTotal;
+    } else {
+      prog(2, "Lendo arquivo local…", f.name);
+      const pcmFull = await paraPCM16k(await f.arrayBuffer());
+      durOriginal = Math.round(pcmFull.length / 16000);
+      const corte = cortarParaAnalise(pcmFull);
+      pcm = corte.pcm; durTotal = corte.dur;
+    }
+    if (durTotal < 5) throw new Error("Áudio muito curto (mínimo de ~5s).");
     DADOS.info = { title: f.name, duration: durTotal, thumb: "" };
     const chunks = await nucleo(pcm, durTotal);
     $("v-thumb").hidden = true; $("v-thumb-ph").hidden = false;
     $("v-titulo").textContent = f.name;
-    $("v-meta").textContent = fmtT(durTotal) + " · " + chunks.length + " blocos transcritos · processado 100% localmente";
+    const corteMsg = (durOriginal && durTotal < durOriginal - 2) ? "Analisados primeiros " + fmtT(durTotal) + " de " + fmtT(durOriginal) + " · " : fmtT(durTotal) + " · ";
+    $("v-meta").textContent = corteMsg + chunks.length + " blocos transcritos · processado localmente";
     $("export-status").textContent = isAudioOnly ? "Arquivo de áudio: legendas e momentos prontos (sem exportação de vídeo)." : "";
     $("s-res").hidden = false;
     DADOS.temVideo = !isAudioOnly;

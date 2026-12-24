@@ -11,7 +11,7 @@
 # 4. Cache com validade (URLs do googlevideo expiram em ~6h) e suporte a cookies do YouTube
 #    (cookies.txt local, YOUTUBE_COOKIES_FILE ou variável de ambiente YOUTUBE_COOKIES)
 #    para contornar o bloqueio "Sign in to confirm you're not a bot".
-import glob, hashlib, json, mimetypes, os, re, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import glob, hashlib, json, mimetypes, os, re, shutil, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler
 
 CACHE = {}
@@ -136,6 +136,49 @@ def garantir_download_local(url, modo):
             caminho = max(cand, key=os.path.getmtime)
         return caminho
 
+
+PCM_DIR = os.path.join(tempfile.gettempdir(), "clipador-pcm")
+
+def ffmpeg_exe():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        pass
+    ff = shutil.which("ffmpeg")
+    if ff:
+        return ff
+    raise RuntimeError("FFmpeg não encontrado. Rode: pip install imageio-ffmpeg")
+
+def converter_pcm_f32(src_path, max_min, chave):
+    """Decodifica áudio via FFmpeg (fora do navegador!) para Float32 mono 16 kHz.
+    Corta a duração na ENTRADA — nunca carrega horas de áudio descomprimido na RAM do Chrome."""
+    os.makedirs(PCM_DIR, exist_ok=True)
+    # limpa caches antigos (> 2h) para não encher o disco
+    try:
+        for f in glob.glob(os.path.join(PCM_DIR, "*.f32")):
+            if time.time() - os.path.getmtime(f) > 7200:
+                os.remove(f)
+    except Exception:
+        pass
+    out = os.path.join(PCM_DIR, f"{chave}.f32")
+    if os.path.isfile(out) and os.path.getsize(out) > 64000 and not max_min:
+        return out
+    cmd = [ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error"]
+    if max_min and float(max_min) > 0:
+        cmd += ["-t", str(int(float(max_min) * 60))]  # limita ANTES de abrir/decodificar tudo
+    cmd += ["-i", src_path, "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", out]
+    r = subprocess.run(cmd, capture_output=True, timeout=900)
+    if r.returncode != 0 or not os.path.isfile(out):
+        detalhe = (r.stderr or b"").decode("utf-8", "ignore")[-350:]
+        raise RuntimeError("FFmpeg não conseguiu converter o áudio: " + detalhe)
+    # alinha tamanho em múltiplos de 4 bytes (Float32)
+    tam = os.path.getsize(out)
+    if tam % 4:
+        with open(out, "r+b") as f:
+            f.truncate(tam - (tam % 4))
+    return out
+
 class handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -143,6 +186,36 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
         self.send_header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, Content-Type")
+
+    def do_POST(self):
+        try:
+            u = urllib.parse.urlparse(self.path)
+            caminho = u.path.rstrip("/")
+            if caminho != "/api/local-pcm-upload" or os.environ.get("LOCAL_SERVER") != "1":
+                return self._json(404, {"error": "Rota indisponível."})
+            p = urllib.parse.parse_qs(u.query)
+            max_min = (p.get("maxMin") or ["30"])[0]
+            ext = re.sub(r"[^a-zA-Z0-9]", "", (p.get("ext") or ["mp4"])[0])[:8] or "mp4"
+            os.makedirs(PCM_DIR, exist_ok=True)
+            src = os.path.join(PCM_DIR, f"upload_{hashlib.md5(os.urandom(8)).hexdigest()[:10]}.{ext}")
+            restante = int(self.headers.get("Content-Length") or 0)
+            with open(src, "wb") as f:
+                while restante > 0:
+                    b = self.rfile.read(min(1 << 20, restante))
+                    if not b: break
+                    f.write(b)
+                    restante -= len(b)
+            pcm_file = converter_pcm_f32(src, max_min, "conv_" + os.path.basename(src))
+            try: os.remove(src)
+            except Exception: pass
+            return self._enviar_pcm(pcm_file)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            try:
+                return self._json(500, {"error": str(e)[:350]})
+            except Exception:
+                pass
 
     def do_OPTIONS(self):
         self.send_response(204); self._cors()
@@ -259,6 +332,21 @@ class handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(b)
 
+    def _enviar_pcm(self, caminho):
+        tam = os.path.getsize(caminho)
+        self.close_connection = True
+        self.send_response(200)
+        self._cors()
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(tam))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        with open(caminho, "rb") as f:
+            while True:
+                b = f.read(1 << 20)
+                if not b: break
+                self.wfile.write(b)
+
     def _arquivo_estatico(self, caminho):
         # Usado apenas no servidor local (server.py). Na Vercel os estáticos são servidos pela CDN.
         rel = "index.html" if caminho in ("/", "/index.html") else urllib.parse.unquote(caminho).lstrip("/")
@@ -282,6 +370,26 @@ class handler(BaseHTTPRequestHandler):
         try:
             u = urllib.parse.urlparse(self.path)
             caminho = u.path.rstrip("/") or "/"
+            if caminho == "/api/local-status":
+                eh_local = os.environ.get("LOCAL_SERVER") == "1"
+                return self._json(200 if eh_local else 404, {"local": eh_local})
+            if caminho == "/api/local-pcm":
+                if os.environ.get("LOCAL_SERVER") != "1":
+                    return self._json(404, {"error": "Disponível apenas no servidor local."})
+                p = urllib.parse.parse_qs(u.query)
+                url = (p.get("url") or [""])[0].strip()
+                if url and not re.match(r"^https?://", url, re.I):
+                    url = "https://" + url
+                host = (urllib.parse.urlparse(url).hostname or "").lower()
+                if not re.search(r"(^|\.)(youtube\.com|youtu\.be)$", host):
+                    return self._json(400, {"error": "URL do YouTube inválida."})
+                max_min = (p.get("maxMin") or ["30"])[0]
+                # 1) yt-dlp baixa mídia compacta pro disco (uma vez, cacheado)
+                src = garantir_download_local(url, "audio")
+                # 2) FFmpeg converte só os minutos pedidos p/ PCM mono 16k — zero RAM de navegador
+                chave = hashlib.md5(f"{src}|{max_min}|{os.path.getsize(src)}".encode()).hexdigest()[:16]
+                pcm_file = converter_pcm_f32(src, max_min, chave)
+                return self._enviar_pcm(pcm_file)
             if caminho != "/api/download":
                 # Fallback estático: garante que o site abra tanto pela CDN da Vercel
                 # quanto se o entrypoint Python receber todas as requisições.

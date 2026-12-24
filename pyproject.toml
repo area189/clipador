@@ -1,8 +1,0 @@
-[project]
-name = "clipador"
-version = "0.4.3"
-requires-python = ">=3.9"
-dependencies = ["yt-dlp"]
-
-[tool.vercel]
-entrypoint = "api.download:handler"
