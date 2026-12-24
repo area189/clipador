@@ -197,9 +197,9 @@ class handler(BaseHTTPRequestHandler):
             u = urllib.parse.urlparse(self.path)
             caminho = u.path.rstrip("/") or "/"
             if caminho != "/api/download":
-                if os.environ.get("LOCAL_SERVER") == "1":
-                    return self._arquivo_estatico(u.path)
-                return self._json(404, {"error": "Página não encontrada."})
+                # Fallback estático: garante que o site abra tanto pela CDN da Vercel
+                # quanto se o entrypoint Python receber todas as requisições.
+                return self._arquivo_estatico(u.path)
             p = urllib.parse.parse_qs(u.query)
             url = (p.get("url") or [""])[0].strip()
             modo = (p.get("mode") or ["info"])[0].strip()

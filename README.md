@@ -5,11 +5,11 @@ e receba os melhores momentos em 9:16 ou 16:9, com gancho e legendas, prontos pa
 
 ## Como rodar (recomendado: servidor local, sem as travas da Vercel)
 
-O servidor local usa Python puro + `yt-dlp`, sem limite de 4,5 MB por resposta nem de 60 segundos:
+O script `rodar_local.py` (de propósito NÃO se chama `server.py`, para a Vercel não tentar usá-lo como entrypoint) usa Python puro + `yt-dlp`, sem limite de 4,5 MB por resposta nem de 60 segundos:
 
 ```bash
 pip install -r requirements.txt
-python3 server.py
+python3 rodar_local.py
 ```
 
 Abra **http://localhost:8000** no **Chrome ou Edge** (necessários para MediaRecorder na exportação).
@@ -18,7 +18,7 @@ Abra **http://localhost:8000** no **Chrome ou Edge** (necessários para MediaRec
 
 IPs de nuvem (Vercel, AWS etc.) e às vezes redes compartilhadas sofrem esse bloqueio do YouTube. Soluções:
 
-1. **Rodar via `python3 server.py`** no seu computador (IP residencial costuma passar direto).
+1. **Rodar via `python3 rodar_local.py`** no seu computador (IP residencial costuma passar direto).
 2. Exportar seus cookies do YouTube (extensão "Get cookies.txt LOCALLY" no Chrome, estando logado no YouTube)
    e salvar o arquivo como **`cookies.txt` na raiz deste projeto** (já está no `.gitignore` — não suba para o GitHub).
 3. Na Vercel: cadastrar o conteúdo de `cookies.txt` na variável de ambiente **`YOUTUBE_COOKIES`** (Settings → Environment Variables).
@@ -59,3 +59,16 @@ IPs de nuvem (Vercel, AWS etc.) e às vezes redes compartilhadas sofrem esse blo
 - A qualidade da imagem exportada de links segue o formato progressivo (até 360p) acessível sem mesclagem ffmpeg no servidor.
 - MKV com áudio AC3/EAC3 pode não ser decodificado pelo Chrome; nesses casos converta antes:
   `ffmpeg -i entrada.mkv -c:v copy -c:a aac saida.mp4`.
+
+## Nota sobre deploy na Vercel (correção do erro PYTHON_ENTRYPOINT_NOT_FOUND)
+
+A Vercel procura `server.py` na raiz automaticamente. Por isso o script local foi renomeado para
+`rodar_local.py` e o `pyproject.toml` declara explicitamente:
+
+```toml
+[tool.vercel]
+entrypoint = "api.download:handler"
+```
+
+Além disso, `api/download.py` também entrega `index.html`, `css/` e `js/` se a requisição passar pela função,
+evitando página em branco em qualquer modo de roteamento da Vercel.
