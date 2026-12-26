@@ -42,7 +42,19 @@
       </div>
     </div>
 
-    <h3 class="sec-titulo">Configurações de análise</h3>
+    <h3 class="sec-titulo">Comece com um clique</h3>
+<div class="campo-link">
+<button type="button" class="btn" data-modo="shorts">📱 Shorts</button>
+<button type="button" class="btn" data-modo="gameplay">🎮 Live com câmera</button>
+<button type="button" class="btn" data-modo="video">🖥️ Vídeo 16:9</button>
+</div>
+<div class="campo-link" style="margin-top:10px">
+<input id="chaveIA" type="password" placeholder="Chave Gemini (opcional): ativa os agentes de IA" autocomplete="off">
+<a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Criar chave</a>
+</div>
+<div class="muted" id="ia-status"></div>
+
+<h3 class="sec-titulo">Configurações de análise</h3>
     <div class="opts">
       <label>Formato
         <select id="formato">
@@ -94,7 +106,7 @@
     <div class="opts">
       <label>Estilo da legenda
         <select id="estiloLeg">
-          <option value="amarelo" selected>Clássico amarelo (contorno)</option>
+          <option value="palavra" selected>Palavra por palavra (destaque)</option><option value="amarelo">Clássico amarelo (contorno)</option>
           <option value="caixa">Caixa preta estilo creator</option>
           <option value="verde">Neon verde</option>
           <option value="branco">Minimalista branco</option>
@@ -103,10 +115,17 @@
       <label>Enquadramento (9:16)
         <select id="layoutClip">
           <option value="crop" selected>Corte vertical direto (rosto central)</option>
-          <option value="blur">Fundo desfocado (não corta a cena)</option>
+          <option value="cam">Câmera em cima + jogo embaixo</option><option value="blur">Fundo desfocado (não corta a cena)</option>
         </select>
       </label>
-      <label>Qualidade
+      <label>Modelo de edição
+<select id="modeloEdicao"><option value="padrao">Padrão</option><option value="meme">Meme (zoom, flash e impacto)</option></select>
+</label>
+<label><input type="checkbox" id="semSilencio"> Cortar silêncios</label>
+<label>Câmera: posição horizontal <input type="range" id="camX" min="0" max="100" value="100"></label>
+<label>Câmera: posição vertical <input type="range" id="camY" min="0" max="100" value="100"></label>
+<label>Câmera: tamanho da área <input type="range" id="camTam" min="10" max="60" value="30"></label>
+<label>Qualidade
         <select id="qualidade">
           <option value="720" selected>HD 720p · 4 Mbps</option>
           <option value="1080">Full HD 1080p · 8 Mbps</option>

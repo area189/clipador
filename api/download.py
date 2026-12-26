@@ -350,6 +350,9 @@ class handler(BaseHTTPRequestHandler):
     def _arquivo_estatico(self, caminho):
         # Usado apenas no servidor local (server.py). Na Vercel os estáticos são servidos pela CDN.
         rel = "index.html" if caminho in ("/", "/index.html") else urllib.parse.unquote(caminho).lstrip("/")
+        # Só os arquivos do site: nunca expor cookies.txt, código ou outros arquivos da pasta.
+        if rel not in ("index.html", "js/app.js", "css/style.css"):
+            return self._json(404, {"error": "Arquivo não encontrado."})
         full = os.path.realpath(os.path.join(RAIZ, rel))
         if not full.startswith(RAIZ + os.sep) or not os.path.isfile(full):
             return self._json(404, {"error": "Arquivo não encontrado."})

@@ -23,7 +23,7 @@ if __name__ == "__main__":
         import yt_dlp  # noqa: F401
     except ImportError:
         raise SystemExit("Dependência ausente. Rode: pip install -r requirements.txt")
-    httpd = ThreadingHTTPServer(("0.0.0.0", PORTA), mod.handler)
+    httpd = ThreadingHTTPServer(("127.0.0.1", PORTA), mod.handler)
     print(f"Clipador IA rodando em http://localhost:{PORTA}  (Ctrl+C para parar)")
     try:
         httpd.serve_forever()
